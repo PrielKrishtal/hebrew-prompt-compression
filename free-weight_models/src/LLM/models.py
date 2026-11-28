@@ -1,0 +1,52 @@
+"""Model factory: turn a ModelConfig into a standard LangChain BaseChatModel."""
+
+import os
+
+from langchain_core.language_models.chat_models import BaseChatModel
+
+from config import ModelConfig
+
+
+def build_chat_model(cfg: ModelConfig) -> BaseChatModel:
+    """Create the right LangChain chat model based on `cfg.provider`."""
+    if cfg.provider == "ollama":
+        from langchain_ollama import ChatOllama
+
+        kwargs = {
+            "model": cfg.model,
+            "temperature": cfg.temperature,
+            "num_ctx": cfg.num_ctx,
+        }
+        if cfg.base_url:
+            kwargs["base_url"] = cfg.base_url
+        if cfg.reasoning is not None:
+            # Maps to Ollama's `think` field for reasoning models like Qwen3
+            kwargs["reasoning"] = cfg.reasoning
+        return ChatOllama(**kwargs)
+
+    if cfg.provider == "openai_compatible":
+        from langchain_openai import ChatOpenAI
+
+        api_key = os.environ.get(cfg.api_key_env or "", "")
+        if not api_key:
+            raise RuntimeError(f"Missing env var {cfg.api_key_env} for model {cfg.id}")
+        return ChatOpenAI(
+            model=cfg.model,
+            base_url=cfg.base_url,
+            api_key=api_key,
+            temperature=cfg.temperature,
+        )
+
+    if cfg.provider == "google":
+        from langchain_google_genai import ChatGoogleGenerativeAI
+
+        api_key = os.environ.get(cfg.api_key_env or "GEMINI_API_KEY", "")
+        if not api_key:
+            raise RuntimeError(f"Missing env var {cfg.api_key_env} for model {cfg.id}")
+        return ChatGoogleGenerativeAI(
+            model=cfg.model,
+            google_api_key=api_key,
+            temperature=cfg.temperature,
+        )
+
+    raise ValueError(f"Unsupported provider: {cfg.provider}")

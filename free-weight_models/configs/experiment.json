@@ -1,0 +1,13 @@
+{
+  "experiment_name": "smoke_test_qwen3_8b",
+  "keep_rates": [0.7, 0.5],
+  "case_limit": 3,
+  "models": [
+    {
+      "id": "qwen3-8b-local",
+      "provider": "ollama",
+      "model": "qwen3:8b",
+      "reasoning": true
+    }
+  ]
+}
