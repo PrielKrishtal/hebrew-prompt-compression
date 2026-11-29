@@ -8,6 +8,7 @@ Usage (from repo root):
 import argparse
 import sys
 from pathlib import Path
+from dotenv import load_dotenv
 
 # Make both `free-weight_models/src` and `feasibility_test/src` importable automatically
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -18,7 +19,7 @@ for path in (PROJECT_ROOT / "src", REPO_ROOT / "feasibility_test" / "src"):
 
 from config import load_config  # noqa: E402
 from evaluation.metrics import enrich_with_metrics  # noqa: E402
-from evaluation.report import save_and_print_report  # noqa: E402
+from evaluation.reports import save_and_print_report  # noqa: E402
 from llm.prompts import load_spec_prompts  # noqa: E402
 from pipeline.cache import DiskCache  # noqa: E402
 from pipeline.data import load_hebrew_cases  # noqa: E402
@@ -32,6 +33,7 @@ def resolve_repo_path(path: Path) -> Path:
 
 def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8")
+    load_dotenv(REPO_ROOT / ".env")
 
     parser = argparse.ArgumentParser(description="Run open-weight Hebrew prompt compression.")
     parser.add_argument(

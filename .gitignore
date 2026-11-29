@@ -7,3 +7,6 @@ data/cache/
 **/data/cache/
 CLAUDE.md
 .ipynb_checkpoints/
+*.pyc
+free-weight_models/outputs/
+.vscode/

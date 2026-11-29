@@ -2,6 +2,7 @@
 
 import re
 import time
+import ast
 from typing import Any
 
 from langchain_core.messages import AIMessage
@@ -13,32 +14,43 @@ from llm.prompts import build_prompt_template
 
 THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL)
 CODE_FENCE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
+HEBREW_ASCII_GERSHAYIM = re.compile(r'(?<=[\u05D0-\u05EA])"(?=[\u05D0-\u05EA])')
+
+
+def _extract_text(content: Any) -> str:
+    """Extract only final text from an AIMessage (handles str or list of content blocks)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text" and not block.get("thought"):
+                parts.append(block.get("text", ""))
+        return "".join(parts)
+    return str(content)
 
 
 def clean_model_output(raw_text: str) -> tuple[str, bool]:
-    """Remove model-added reasoning blocks and code fences without rewriting the text.
-
-    Args:
-        raw_text: Unprocessed text returned by the model.
-
-    Returns:
-        A pair containing the cleaned text and whether cleaning changed it.
-    """
-    cleaned = THINK_BLOCK.sub("", raw_text).strip()
+    """Unwrap stringified blocks if cached, strip <think>/fences, and normalize Hebrew quotes."""
+    text = raw_text.strip()
+    if text.startswith("[{") and "'text':" in text:
+        try:
+            blocks = ast.literal_eval(text)
+            if isinstance(blocks, list):
+                text = _extract_text(blocks).strip()
+        except (ValueError, SyntaxError):
+            pass
+    cleaned = THINK_BLOCK.sub("", text).strip()
     cleaned = CODE_FENCE.sub("", cleaned).strip()
+    cleaned = HEBREW_ASCII_GERSHAYIM.sub("״", cleaned)
     return cleaned, cleaned != raw_text.strip()
 
 
 def _parse_ai_message(message: AIMessage) -> dict[str, Any]:
-    """Extract output text and token metadata from a LangChain AI message.
-
-    Args:
-        message: Response message returned by the chat model.
-
-    Returns:
-        A dictionary containing raw and cleaned text, cleaning status, and provider token counts.
-    """
-    raw_text = message.content if isinstance(message.content, str) else str(message.content)
+    """Extract raw text, cleaned text, and provider token metadata from an AIMessage."""
+    raw_text = _extract_text(message.content)
     cleaned_text, was_cleaned = clean_model_output(raw_text)
     usage = getattr(message, "usage_metadata", None) or {}
     return {
@@ -50,17 +62,28 @@ def _parse_ai_message(message: AIMessage) -> dict[str, Any]:
     }
 
 
+TRANSIENT_MARKERS = (
+    "503",
+    "429",
+    "504",
+    "500",
+    "unavailable",
+    "resource_exhausted",
+    "overloaded",
+    "timeout",
+)
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    """Return True for temporary server/rate-limit errors worth waiting out."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in TRANSIENT_MARKERS)
+
+
 def build_compression_chain(cfg: ModelConfig) -> Runnable:
-    """Build a prompt-to-model chain with retries for transient errors.
-
-    Args:
-        cfg: Configuration for the chat model.
-
-    Returns:
-        An LCEL runnable that formats prompts, calls the model, and parses its response.
-    """
+    """Build the full LCEL chain (retries are handled visibly in timed_batch)."""
     prompt = build_prompt_template()
-    model = build_chat_model(cfg).with_retry(stop_after_attempt=3)
+    model = build_chat_model(cfg)
     parser = RunnableLambda(_parse_ai_message)
     return prompt | model | parser
 
@@ -69,23 +92,24 @@ def timed_batch(
     chain: Runnable,
     inputs: list[dict[str, str]],
     max_concurrency: int,
+    max_retries: int = 5,
 ) -> list[dict[str, Any]]:
-    """Run a batch through the chain and estimate latency for each output.
-
-    Args:
-        chain: LCEL runnable to invoke.
-        inputs: Prompt variables for each batch item.
-        max_concurrency: Maximum number of concurrent chain invocations.
-
-    Returns:
-        Chain outputs, each augmented with an approximate `latency_ms` value.
-    """
+    """Invoke the LCEL chain on a batch, waiting out temporary 503/429 server spikes."""
     if not inputs:
         return []
-    started = time.perf_counter()
-    outputs = chain.batch(inputs, config={"max_concurrency": max_concurrency})
-    elapsed_ms = (time.perf_counter() - started) * 1000.0
-    per_item_ms = elapsed_ms / len(outputs)
-    for out in outputs:
-        out["latency_ms"] = round(per_item_ms, 1)
-    return outputs
+    for attempt in range(max_retries):
+        started = time.perf_counter()
+        try:
+            outputs = chain.batch(inputs, config={"max_concurrency": max_concurrency})
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            per_item_ms = elapsed_ms / len(outputs)
+            for out in outputs:
+                out["latency_ms"] = round(per_item_ms, 1)
+            return outputs
+        except Exception as exc:
+            if not _is_transient_error(exc) or attempt + 1 == max_retries:
+                raise
+            wait_s = min(15 * (2**attempt), 90)
+            print(f"\nServer busy (503/429), retrying in {wait_s}s ({attempt + 1}/{max_retries - 1})...")
+            time.sleep(wait_s)
+    raise RuntimeError("Unreachable")

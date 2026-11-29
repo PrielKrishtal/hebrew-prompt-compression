@@ -3,6 +3,7 @@
 import math
 from dataclasses import dataclass
 from typing import Any
+from llm.chain import build_compression_chain, clean_model_output, timed_batch
 
 from tqdm.auto import tqdm
 
@@ -10,7 +11,6 @@ from tqdm.auto import tqdm
 from hebrew_token_tax.compressors import first_violation, is_valid_deletion
 
 from config import ModelConfig, RetryPolicy
-from llm.chain import build_compression_chain, timed_batch
 from llm.prompts import format_teacher_text, teacher_prompt_sha
 from pipeline.cache import DiskCache
 from pipeline.data import case_context, word_count
@@ -147,7 +147,8 @@ def run_model_compression(
             )
             hit = cache.get(model_cfg.id, cache_key)
             if hit is not None:
-                cached_results[idx] = hit
+                cleaned_text, was_cleaned = clean_model_output(hit["raw_text"])
+                cached_results[idx] = {**hit, "cleaned_text": cleaned_text, "was_cleaned": was_cleaned}
                 job.cache_hits += 1
             else:
                 to_call_indices.append(idx)

@@ -1,52 +1,82 @@
 # Open-Weight Teacher Compression (`free-weight_models`)
 
-## Purpose
+This folder tests **free, open-weight LLMs** (like Qwen and Gemma) as Hebrew prompt compressors.
 
-This module tests **open-weight LLMs** (such as Qwen and Gemma) as deletion-only Hebrew prompt compressors at **70%** and **50%** keep rates. The goal is to find a free/open-weight teacher—whose license allows distillation—that achieves strong `o200k_base` token savings while keeping critical facts intact, under the **exact same conditions** used for GPT and Claude in `feasibility_test/` (Test 3). Chatbot answering and judge grading will connect to these outputs in the next stage.
-
----
-
-## Steps Taken to Build This Pipeline
-
-1. **Isolated Workspace on a Clean Branch**
-   Created `free-weight_models/` on a new branch from `main` so open-weight experiments stay completely separate from `feasibility_test/` without altering any baseline files.
-2. **Audited & Connected `feasibility_test/` as Single Source of Truth**
-   Instead of copy-pasting prompts or rules, the pipeline reads directly from the feasibility test:
-   - **Cases:** `feasibility_test/data/03/cases_he.json` (48 Hebrew cases, combined as `history + "\n\n" + doc`).
-   - **Prompts:** `feasibility_test/notebooks/03_spec.md` (`### Teacher (Hebrew)` and `### Teacher length feedback`), parsed verbatim.
-   - **Validator:** Imports `is_valid_deletion()` and `first_violation()` directly from `hebrew_token_tax.compressors` so no model can rewrite, reorder, or add words.
-3. **Designed a Config-Driven LangChain (LCEL) Architecture**
-   Wrapped the prompt, model, and parser into a standard LangChain chain (`prompt | model | cleaner`) controlled by a single JSON file (`configs/experiment.json`) validated with Pydantic (`src/config.py`). Switching between local GPU models (Ollama) and hosted open-weight APIs (OpenRouter, Google AI Studio, etc.) or changing keep rates requires only editing JSON.
-4. **Added Open-Weight Safeguards & Resume-Safe Caching**
-   - **Output cleaner (`llm/chain.py`):** Deterministically strips `<think>...</think>` blocks and markdown code fences without touching Hebrew wording.
-   - **Exact Test 3 retry loop (`pipeline/runner.py`):** Up to 3 attempts per case (retrying invalid deletions and outputs >10% over target with the length-feedback prompt), keeping the closest valid output.
-   - **Per-call disk cache (`pipeline/cache.py`):** Saves each attempt immediately to `outputs/cache/` keyed by model, settings, prompt hash, case, and rate—safe to interrupt and resume.
-5. **Wired Up Local GPU Smoke Test & Reporting**
-   Configured a 3-case smoke test for `qwen3:8b` on an RTX 4060 via Ollama (`max_concurrency: 1`) and built `evaluation/` to score `o200k_base` token savings and `critical_facts` retention, exporting machine-readable JSONL, a human-readable Hebrew preview (`samples.md`), and a CSV leaderboard.
+**The goal:** Find an open-weight "teacher" model (whose license allows distillation) that can shorten Hebrew customer-service prompts to **70%** and **50%** of their length **by deleting words and Hebrew prefixes only**—without rewriting text or losing critical facts. Once we find a strong teacher, we will run it on all 48 cases, evaluate answer accuracy with the Chatbot + Judge, and later use its outputs to train a fast, small **DictaBERT** student model.
 
 ---
 
-## Structure
+## The Workflow (How Compression Works)
 
-| Path                      | Responsibility                                                                                                     |
-| :------------------------ | :----------------------------------------------------------------------------------------------------------------- |
-| `configs/experiment.json` | Control panel: models, provider settings, keep rates, and `case_limit` (`3` or `null`)                             |
-| `src/config.py`           | Strict Pydantic schemas that catch JSON typos before running                                                       |
-| `src/llm/`                | `prompts.py` (loads `03_spec.md`), `models.py` (LangChain model factory), `chain.py` (LCEL chain + cleaner)        |
-| `src/pipeline/`           | `data.py` (loads `cases_he.json`), `cache.py` (disk cache), `runner.py` (3-attempt retry & validation loop)        |
-| `src/evaluation/`         | `metrics.py` (`o200k_base` savings + `critical_facts`), `report.py` (`results.jsonl`, `samples.md`, `summary.csv`) |
-| `run.py`                  | Single entry point that ties everything together                                                                   |
-| `outputs/`                | Gitignored folder for `cache/` and `runs/<experiment_name>/`                                                       |
+Every run takes the exact same Hebrew cases, prompts, and rules from `feasibility_test/` (Test 3) so results are 100% comparable to our earlier GPT and Claude tests:
 
----
-
-## How to Use
-
-### 1. Setup (One-Time per Machine)
-
-With the project `.venv` active and [Ollama](https://ollama.com/) running:
-
-```bash
-ollama pull qwen3:8b
-pip install langchain-core langchain-ollama
+```text
+  Hebrew Case              Test 3 Prompt            Open-Weight LLM          Cleaner & Validator           Saved Outputs
+(history + doc)   ──►   (70% or 50% target)   ──►  (Ollama / AI Studio) ──► (is_valid_deletion +   ──►  results.jsonl
+                                                         ▲                   up to 3 retries)           samples.md
+                                                         │                                              summary.csv
+                                                Disk Cache (outputs/cache/)
 ```
+
+1. **Read the data & prompt (no duplication):** Loads Hebrew cases (`history + doc`, leaving questions untouched) from `feasibility_test/data/03/cases_he.json` and reads the exact teacher prompt from `feasibility_test/notebooks/03_spec.md`.
+2. **Check the cache:** Before calling any model, checks `outputs/cache/`. If the exact same call was already run, it reuses the saved answer instantly (safe to pause and resume anytime).
+3. **Call the LLM & clean the reply:** Sends the prompt through a LangChain pipeline (`prompt | model | cleaner`). The cleaner strips `<think>` tags, code fences, and fixes ASCII quotes inside Hebrew acronyms (`ש"ח` → `ש״ח`) without changing any words.
+4. **Validate & retry (up to 3 attempts):** Checks every output with `is_valid_deletion()` from `feasibility_test/`.
+   - If the model rewrote, reordered, or invented even one word → rejected and retried.
+   - If the output is valid, but still more than **+10%** longer than the target → retried with a feedback message asking it to delete more.
+   - Keeps the closest valid answer. If all 3 attempts fail validation, falls back to the original text and marks it as failed.
+5. **Score & save reports:** Counts token savings using `o200k_base` (`tiktoken`), checks how many `critical_facts` survived, prints a summary table, and saves everything under `free-weight_models/outputs/runs/<experiment_name>/`:
+   - `samples.md` — Easy-to-read Hebrew outputs (best file for manual inspection).
+   - `summary.csv` — Average savings, keep rate, facts kept, and failures per model/rate.
+   - `results.jsonl` — Full machine-readable data for the upcoming Chatbot + Judge stage.
+
+---
+
+## How It's Built in the Code
+
+Everything is driven by JSON config files in `configs/`, so you can swap models, providers, keep rates, or case limits without touching Python code.
+
+| Path                     | What it does                                                                                                                                               |
+| :----------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `run.py`                 | Main entry point. Loads `.env`, reads the config, runs the pipeline, and writes reports.                                                                   |
+| `configs/`               | Experiment settings (`experiment.json` for local Ollama, `smoke_gemma4.json` for Google AI Studio).                                                        |
+| `src/config.py`          | Validates the JSON config with Pydantic so typos fail fast before any model runs.                                                                          |
+| `src/llm/prompts.py`     | Reads the Test 3 Hebrew prompts straight from `03_spec.md` into a LangChain template.                                                                      |
+| `src/llm/models.py`      | Model factory: switches cleanly between `ollama` (local GPU), `google` (AI Studio), and `openai_compatible` APIs.                                          |
+| `src/llm/chain.py`       | Runs the LangChain chain, cleans model outputs, and automatically waits/retries on `503`/`429` server busy errors.                                         |
+| `src/pipeline/data.py`   | Loads `cases_he.json` and joins `history` + `doc`.                                                                                                         |
+| `src/pipeline/cache.py`  | Saves every raw LLM call to `outputs/cache/` by a deterministic hash key.                                                                                  |
+| `src/pipeline/runner.py` | Runs the 3-attempt Test 3 retry loop and enforces `is_valid_deletion()`.                                                                                   |
+| `src/evaluation/`        | Measures `o200k_base` token savings + `critical_facts` survival (`metrics.py`) and writes `results.jsonl`, `samples.md`, and `summary.csv` (`reports.py`). |
+| `outputs/`               | Gitignored folder holding `cache/` and `runs/`.                                                                                                            |
+
+---
+
+## What We Tested So Far (3-Case Smoke Tests: `ins_01`–`ins_03`)
+
+1. **`qwen3:8b` (Local RTX 4060 via Ollama)**
+   - **Result:** Failed **5 out of 6** calls.
+   - **Takeaway:** Too small for strict Hebrew deletion on long prompts—it paraphrased words, reordered text, corrupted a Hebrew word, and swapped `ש״ח` for `ש"ח`. This test led us to add the Hebrew quote cleaner in `chain.py`.
+
+2. **`gemma-4-31b-it` (Google AI Studio Free Tier)**
+   - **Result:** Blocked by temporary `503 UNAVAILABLE` server congestion on Google's side. Saved to retry later.
+
+3. **`gemma-4-26b-a4b-it` (`reasoning: false`, Google AI Studio Free Tier)**
+   - **Result:** Passed **6 out of 6** deletion checks cleanly, proving the full pipeline (caching, cleaning, backoff retries, scoring) works end-to-end.
+
+   | Target Keep | Token Savings | Actual Keep (Words) | Facts Kept | Failures | Length Misses |
+   | :---------: | :-----------: | :-----------------: | :--------: | :------: | :-----------: |
+   |   **70%**   |     2.90%     |         97%         |   97.78%   |  0 / 3   |     3 / 3     |
+   |   **50%**   |    21.91%     |         78%         |   97.78%   |  0 / 3   |     3 / 3     |
+   - **Takeaway:** Zero hallucinations and very clean Hebrew, but **too cautious without thinking enabled**. At 70% it barely deleted anything; at 50% it did well on `ins_02` (35.4% token savings, 100% facts kept) but left most of the policy text untouched on `ins_03`.
+
+---
+
+## Next Tasks & Trials
+
+We will keep running fast 3-case smoke tests until a model hits **0–1 failures**, actual keep rates close to **70% / 50%**, and high **facts kept**:
+
+1. **Trial 1 — Turn thinking ON for `gemma-4-26b-a4b-it`:** Test a new config with `"reasoning": true` and `"max_output_tokens": 8192` to see if planning tokens fix the under-compression.
+2. **Trial 2 — Retry `gemma-4-31b-it` (dense 31B):** Test during quieter Google AI Studio hours (much larger active parameter count than 26B-A4B).
+3. **Trial 3 — Benchmark a second model family (Colab GPU or hosted API):** Run **`Qwen3-32B`** or **`Llama 3.3 70B`** (e.g., on Google Colab L4/A100 with zero `503` errors) to compare against Gemma.
+4. **Scale & Evaluate the Winner:** Run the best 1–2 teachers on all **48 Hebrew cases**, connect `results.jsonl` to the Test 3 **Chatbot + Judge** evaluation against our GPT/Claude baseline, and then move to morpheme alignment and **DictaBERT** student training.

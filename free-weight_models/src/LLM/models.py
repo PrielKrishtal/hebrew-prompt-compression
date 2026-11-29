@@ -51,13 +51,22 @@ def build_chat_model(cfg: ModelConfig) -> BaseChatModel:
     if cfg.provider == "google":
         from langchain_google_genai import ChatGoogleGenerativeAI
 
-        api_key = os.environ.get(cfg.api_key_env or "GEMINI_API_KEY", "")
+        env_name = cfg.api_key_env or "GEMINI_API_KEY"
+        api_key = os.environ.get(env_name)
         if not api_key:
-            raise RuntimeError(f"Missing env var {cfg.api_key_env} for model {cfg.id}")
-        return ChatGoogleGenerativeAI(
-            model=cfg.model,
-            google_api_key=api_key,
-            temperature=cfg.temperature,
-        )
+            raise RuntimeError(f"Missing {env_name} in .env")
+        kwargs = {
+            "model": cfg.model,
+            "api_key": api_key,
+            "temperature": cfg.temperature,
+            "max_output_tokens": cfg.max_output_tokens,
+            "timeout": 90,
+            "max_retries": 0,
+        }
+        if cfg.reasoning is False:
+            kwargs["thinking_level"] = "minimal"
+        elif cfg.reasoning is True:
+            kwargs["thinking_level"] = "low"
+        return ChatGoogleGenerativeAI(**kwargs)
 
     raise ValueError(f"Unsupported provider: {cfg.provider}")

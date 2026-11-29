@@ -1,0 +1,17 @@
+{
+  "experiment_name": "smoke_test_gemma4_26b",
+  "keep_rates": [0.7, 0.5],
+  "case_limit": 3,
+  "models": [
+    {
+      "id": "gemma4-26b-aistudio",
+      "provider": "google",
+      "model": "gemma-4-26b-a4b-it",
+      "api_key_env": "GEMINI_API_KEY",
+      "temperature": 0.0,
+      "reasoning": false,
+      "max_output_tokens": 4096,
+      "max_concurrency": 1
+    }
+  ]
+}
