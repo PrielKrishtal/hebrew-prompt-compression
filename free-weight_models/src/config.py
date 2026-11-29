@@ -1,4 +1,4 @@
-"""Load and validate experiment.json using Pydantic schemas."""
+"""Define and load validated Pydantic schemas for experiment configuration."""
 
 import json
 from pathlib import Path
@@ -16,11 +16,15 @@ class StrictModel(BaseModel):
 
 
 class RetryPolicy(StrictModel):
+    """Configure retry limits and acceptable output-length deviation."""
+
     max_attempts: int = Field(default=3, ge=1)
     length_tolerance: float = Field(default=0.10, ge=0.0)
 
 
 class ModelConfig(StrictModel):
+    """Configure a chat model, its provider, and its generation settings."""
+
     id: str
     provider: Literal["ollama", "openai_compatible", "google"]
     model: str
@@ -34,6 +38,8 @@ class ModelConfig(StrictModel):
 
 
 class ExperimentConfig(StrictModel):
+    """Configure the experiment's data, models, targets, and output locations."""
+
     experiment_name: str
     keep_rates: list[KeepRate]
     models: list[ModelConfig]
@@ -45,5 +51,13 @@ class ExperimentConfig(StrictModel):
 
 
 def load_config(path: Path) -> ExperimentConfig:
+    """Read and validate an experiment configuration from JSON.
+
+    Args:
+        path: Path to the JSON configuration file.
+
+    Returns:
+        The validated experiment configuration.
+    """
     raw = json.loads(path.read_text(encoding="utf-8"))
     return ExperimentConfig.model_validate(raw)

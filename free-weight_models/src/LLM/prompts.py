@@ -1,4 +1,4 @@
-"""Read Test 3 teacher prompts verbatim from 03_spec.md and wrap them for LangChain."""
+"""Load Test 3 teacher prompts and format them for the compression pipeline."""
 
 import hashlib
 import json
@@ -15,7 +15,14 @@ PLACEHOLDER = re.compile(r"\{([a-z0-9_]+)\}")
 
 
 def load_spec_prompts(spec_path: Path) -> dict[str, str]:
-    """Read each prompt verbatim from 03_spec.md (exact same parser as feasibility Test 3)."""
+    """Load the teacher prompt blocks verbatim from the Test 3 specification.
+
+    Args:
+        spec_path: Path to the Markdown specification containing the prompt blocks.
+
+    Returns:
+        A dictionary mapping prompt keys to their text.
+    """
     lines = spec_path.read_text(encoding="utf-8").splitlines()
     prompts: dict[str, str] = {}
     for key, title in PROMPT_TITLES.items():
@@ -30,7 +37,14 @@ def load_spec_prompts(spec_path: Path) -> dict[str, str]:
 
 
 def teacher_prompt_sha(prompts: dict[str, str]) -> str:
-    """Short hash of the teacher prompt templates so cache keys track prompt edits."""
+    """Create a stable short hash of both teacher prompt templates.
+
+    Args:
+        prompts: Prompt text keyed by `teacher_he` and `teacher_feedback`.
+
+    Returns:
+        The first 16 hexadecimal characters of the prompts' SHA-256 hash.
+    """
     payload = json.dumps(
         [prompts["teacher_he"], prompts["teacher_feedback"]],
         ensure_ascii=False,
@@ -40,7 +54,18 @@ def teacher_prompt_sha(prompts: dict[str, str]) -> str:
 
 
 def fill_template(template: str, **fields: str) -> str:
-    """Replace {name} placeholders strictly so missing/extra keys fail fast."""
+    """Replace every named template placeholder after validating the supplied keys.
+
+    Args:
+        template: Text containing `{name}` placeholders.
+        **fields: Values for all placeholders in `template`.
+
+    Returns:
+        The template with all placeholders replaced.
+
+    Raises:
+        ValueError: If the provided field names do not exactly match the placeholders.
+    """
     expected = set(PLACEHOLDER.findall(template))
     if expected != set(fields):
         raise ValueError(f"Template placeholders {sorted(expected)} != {sorted(fields)}")
@@ -56,7 +81,18 @@ def format_teacher_text(
     rate: float,
     previous_words: int | None = None,
 ) -> str:
-    """Assemble the exact Test 3 single-message prompt (with optional length feedback)."""
+    """Build the Test 3 teacher prompt for a case and optional retry feedback.
+
+    Args:
+        prompts: Teacher prompt templates.
+        original_text: Text to compress.
+        n_words: Word count of the original text.
+        rate: Requested proportion of words to retain.
+        previous_words: Word count from a prior over-length result, if any.
+
+    Returns:
+        The complete prompt text sent to the model.
+    """
     target_words = round(n_words * rate)
     header = fill_template(
         prompts["teacher_he"],
@@ -76,5 +112,9 @@ def format_teacher_text(
 
 
 def build_prompt_template() -> ChatPromptTemplate:
-    """Single-human-message LangChain template (matches Test 3 & works on Gemma/Qwen)."""
+    """Create a LangChain template containing one human message.
+
+    Returns:
+        A chat prompt template with the `prompt_text` variable.
+    """
     return ChatPromptTemplate.from_messages([("human", "{prompt_text}")])

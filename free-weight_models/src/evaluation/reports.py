@@ -1,4 +1,4 @@
-"""Save detailed JSONL results, a readable Markdown preview, and a summary leaderboard."""
+"""Write detailed evaluation results, readable samples, and a summary leaderboard."""
 
 import json
 from pathlib import Path
@@ -8,7 +8,15 @@ import pandas as pd
 
 
 def _write_readable_samples(records: list[dict[str, Any]], path: Path) -> None:
-    """Write a readable Markdown file with real line breaks for inspecting Hebrew outputs."""
+    """Write a Markdown preview of each compressed result.
+
+    Args:
+        records: Evaluation records to include in the preview.
+        path: Destination path for the Markdown file.
+
+    Returns:
+        None.
+    """
     sections = []
     for rec in records:
         status = f"FAILED (violation: `{rec['last_violation']}`)" if rec["teacher_failed"] else "VALID"
@@ -24,20 +32,25 @@ def _write_readable_samples(records: list[dict[str, Any]], path: Path) -> None:
 
 
 def save_and_print_report(records: list[dict[str, Any]], run_dir: Path) -> pd.DataFrame:
-    """Write results.jsonl, samples.md, and summary.csv into `run_dir` and print the summary."""
+    """Save detailed results and summary files, then print the leaderboard.
+
+    Args:
+        records: Per-case evaluation records to save and summarize.
+        run_dir: Directory where the report files should be written.
+
+    Returns:
+        A DataFrame grouped by model and requested keep rate.
+    """
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Full per-case records (machine-readable, for later chatbot/judge stages)
     jsonl_path = run_dir / "results.jsonl"
     with jsonl_path.open("w", encoding="utf-8") as handle:
         for rec in records:
             handle.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-    # 2. Readable Hebrew preview (for quick visual inspection in VS Code)
     samples_path = run_dir / "samples.md"
     _write_readable_samples(records, samples_path)
 
-    # 3. Summary leaderboard grouped by model and requested keep rate
     df = pd.DataFrame(records)
     summary = (
         df.groupby(["model_id", "requested_keep"], sort=False)

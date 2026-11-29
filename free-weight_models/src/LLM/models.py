@@ -1,4 +1,4 @@
-"""Model factory: turn a ModelConfig into a standard LangChain BaseChatModel."""
+"""Create a LangChain chat model from the configured provider and model settings."""
 
 import os
 
@@ -8,7 +8,18 @@ from config import ModelConfig
 
 
 def build_chat_model(cfg: ModelConfig) -> BaseChatModel:
-    """Create the right LangChain chat model based on `cfg.provider`."""
+    """Construct the LangChain chat model selected by the configuration.
+
+    Args:
+        cfg: Provider, model, and generation settings.
+
+    Returns:
+        A configured LangChain chat model.
+
+    Raises:
+        RuntimeError: If a required provider API key is missing.
+        ValueError: If the configured provider is unsupported.
+    """
     if cfg.provider == "ollama":
         from langchain_ollama import ChatOllama
 

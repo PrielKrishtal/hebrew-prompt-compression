@@ -1,4 +1,4 @@
-"""Run open-weight teacher compression using the exact Test 3 retry & validation rules."""
+"""Run model compression with Test 3 prompts, retries, validation, and caching."""
 
 import math
 from dataclasses import dataclass
@@ -34,10 +34,19 @@ class CompressionJob:
 
     @property
     def original_text(self) -> str:
+        """Return the case's combined history and document text."""
         return case_context(self.case)
 
     def offer_valid(self, text: str, tolerance: float) -> None:
-        """Record a valid deletion: keep it if closest to `rate`; stop if within tolerance."""
+        """Keep the closest valid result and mark the job complete when within tolerance.
+
+        Args:
+            text: Valid compressed text produced by the model.
+            tolerance: Maximum permitted excess keep rate.
+
+        Returns:
+            None.
+        """
         keep = word_count(text) / word_count(self.original_text)
         if self.best_text is None or abs(keep - self.rate) < abs(self.best_keep - self.rate):
             self.best_text, self.best_keep = text, keep
@@ -47,7 +56,16 @@ class CompressionJob:
             self.done = True
 
     def to_record(self, model_cfg: ModelConfig, prompt_sha: str, tolerance: float) -> dict[str, Any]:
-        """Finalize the output record (falls back to original text if all attempts failed)."""
+        """Create the final result record for this compression job.
+
+        Args:
+            model_cfg: Configuration of the model used for the job.
+            prompt_sha: Hash identifying the teacher prompt templates.
+            tolerance: Maximum permitted excess keep rate.
+
+        Returns:
+            A result record containing the compressed text and run metadata.
+        """
         failed = self.best_text is None
         return {
             "case_id": self.case["id"],
@@ -79,7 +97,19 @@ def run_model_compression(
     retry_policy: RetryPolicy,
     cache: DiskCache,
 ) -> list[dict[str, Any]]:
-    """Compress every (case, keep_rate) pair for one model with caching and retries."""
+    """Compress each case at each requested keep rate using one configured model.
+
+    Args:
+        model_cfg: Model and provider settings.
+        cases: Evaluation cases to compress.
+        keep_rates: Requested proportions of words to retain.
+        prompts: Teacher prompt templates.
+        retry_policy: Attempt limit and accepted length tolerance.
+        cache: Disk cache for model responses.
+
+    Returns:
+        One finalized result record for every case and keep-rate pair.
+    """
     chain = build_compression_chain(model_cfg)
     prompt_sha = teacher_prompt_sha(prompts)
     jobs = [CompressionJob(case=case, rate=rate) for rate in keep_rates for case in cases]
@@ -89,7 +119,6 @@ def run_model_compression(
         if not pending:
             break
 
-        # Split pending jobs into cache hits vs. fresh LLM calls
         cached_results: dict[int, dict[str, Any]] = {}
         to_call_indices: list[int] = []
         to_call_inputs: list[dict[str, str]] = []
@@ -125,11 +154,10 @@ def run_model_compression(
                 to_call_inputs.append({"prompt_text": prompt_text})
                 to_call_keys.append(cache_key)
 
-        # Call the LCEL chain only on uncached items
         if to_call_inputs:
             desc = f"{model_cfg.id} | attempt {attempt + 1} ({len(to_call_inputs)} calls)"
             if model_cfg.max_concurrency == 1:
-                # Run one-by-one on local GPU and save to disk right after each call
+                # Persist each local-GPU response immediately so interruptions do not lose completed calls.
                 items = list(zip(to_call_indices, to_call_keys, to_call_inputs, strict=True))
                 for idx, key, inp in tqdm(items, desc=desc):
                     out = timed_batch(chain, [inp], max_concurrency=1)[0]
@@ -142,7 +170,6 @@ def run_model_compression(
                     cache.set(model_cfg.id, key, out)
                     cached_results[idx] = out
                     
-        # Validate every result against feasibility_test's strict Hebrew deletion validator
         for idx, job in enumerate(pending):
             out = cached_results[idx]
             text = out["cleaned_text"]
