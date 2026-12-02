@@ -60,13 +60,13 @@ def build_chat_model(cfg: ModelConfig) -> BaseChatModel:
             "api_key": api_key,
             "temperature": cfg.temperature,
             "max_output_tokens": cfg.max_output_tokens,
-            "timeout": 90,
+            "timeout": 180,
             "max_retries": 0,
         }
         if cfg.reasoning is False:
             kwargs["thinking_level"] = "minimal"
         elif cfg.reasoning is True:
-            kwargs["thinking_level"] = "low"
+            kwargs["thinking_level"] = "high"
         return ChatGoogleGenerativeAI(**kwargs)
 
     raise ValueError(f"Unsupported provider: {cfg.provider}")
