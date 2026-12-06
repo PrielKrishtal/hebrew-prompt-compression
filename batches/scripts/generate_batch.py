@@ -418,21 +418,36 @@ def summarize_case(case: dict) -> str:
     return f"- {case['id']}: {doc_title(case['doc'])} | {intro}"
 
 
+DOC_TARGET_CAP = (230, 245)  # boosted doc targets stay below the hard maximum (250)
+
+
+def doc_request_target(position: int, boost: float) -> tuple[int, int]:
+    """The doc length to ask for: the table's target times `boost`, capped below 250 words.
+
+    Models tend to write shorter than asked, so asking for more lands inside the real rule
+    (120-250 words), which the code still checks. boost=1.0 asks for the table's numbers.
+    """
+    low, high = LENGTH_PATTERN[position].doc
+    return min(round(low * boost), DOC_TARGET_CAP[0]), min(round(high * boost), DOC_TARGET_CAP[1])
+
+
 def build_request(
     slots: Sequence[CaseSlot],
     earlier: Sequence[dict],
     feedback: Sequence[str],
     existing: Sequence[dict] = (),
+    doc_boost: float = 1.0,
 ) -> str:
     """Build the user message: IDs to write, existing and earlier case summaries, retry feedback."""
-    lines = ["Write these cases now, in this order. Word counts are targets from the length table:"]
+    lines = ["Write these cases now, in this order, with these word counts:"]
     for s in slots:
         t = LENGTH_PATTERN[s.position]
+        d_low, d_high = doc_request_target(s.position, doc_boost)
         lines.append(
             f"- {s.id} (domain {s.domain}, pattern position {s.position}): "
-            f"history ~{t.history[0]}-{t.history[1]} words, doc ~{t.doc[0]}-{t.doc[1]} words"
+            f"history ~{t.history[0]}-{t.history[1]} words, doc {d_low}-{d_high} words"
         )
-    lines.append(f"Every doc must have at least {DOC_WORDS[0]} words (count them before you reply).")
+    lines.append("Write each doc to its full length: count its words before you reply.")
 
     if existing:
         lines += ["", "Existing cases from the earlier dataset (never reuse their people, companies, plans or plots):"]
@@ -559,9 +574,10 @@ def vllm_token_counter(base_url: str, model: str) -> tuple[TokenCounter, int | N
 
 @dataclass
 class Reply:
-    """The model's answer text and why it stopped."""
+    """The model's answer text, its reasoning (thinking mode only) and why it stopped."""
     text: str
     finish_reason: str | None = None  # "length" means the answer was cut off
+    reasoning: str = ""  # Gemma's thinking, when --thinking is on and the server separates it
 
 
 class ChatClient(Protocol):
@@ -575,12 +591,13 @@ class OpenAIChat:
     """Calls an OpenAI-compatible chat endpoint with the `openai` library."""
 
     def __init__(self, *, base_url: str, api_key: str, model: str, temperature: float,
-                 seed: int | None, timeout: float, json_mode: bool) -> None:
+                 seed: int | None, timeout: float, json_mode: bool, thinking: bool = False) -> None:
         """Create the client for one server and model."""
         from openai import OpenAI
 
         self.client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=2)
         self.model, self.temperature, self.seed, self.json_mode = model, temperature, seed, json_mode
+        self.thinking = thinking
 
     def complete(self, messages: Sequence[Message], max_tokens: int | None) -> Reply:
         """Call the chat endpoint once and return the reply text and finish reason."""
@@ -591,11 +608,17 @@ class OpenAIChat:
             extra["seed"] = self.seed
         if max_tokens is not None:
             extra["max_tokens"] = max_tokens
+        if self.thinking:
+            # Gemma 4 thinks only when asked; the server needs --reasoning-parser gemma4
+            # to return the thinking separately from the answer.
+            extra["extra_body"] = {"chat_template_kwargs": {"enable_thinking": True}}
         resp = self.client.chat.completions.create(
             model=self.model, messages=list(messages), temperature=self.temperature, **extra
         )
         choice = resp.choices[0]
-        return Reply(text=choice.message.content or "", finish_reason=choice.finish_reason)
+        msg = choice.message
+        reasoning = getattr(msg, "reasoning", None) or getattr(msg, "reasoning_content", None) or ""
+        return Reply(text=msg.content or "", finish_reason=choice.finish_reason, reasoning=reasoning)
 
 
 # ---------------------------------------------------------------------------
@@ -625,6 +648,7 @@ class RunConfig:
     length_tolerance: float = 0.10
     limit: int | None = None  # generate only the first N cases (pilot)
     ids: Sequence[str] = ()  # generate only these prompt IDs, e.g. ("travel_01", "it_06")
+    doc_boost: float = 1.3  # ask for this many times the table's doc length (see doc_request_target)
     budget: Budget = field(default_factory=Budget)
     meta: dict = field(default_factory=dict)  # written to report.json
 
@@ -753,7 +777,7 @@ def generate_dataset(
             label = f"{todo[0].id}..{todo[-1].id} attempt {attempt}"
 
             earlier = [accepted[s.id] for s in full_schedule if s.id in accepted]
-            request = build_request(todo, earlier, feedback, existing)
+            request = build_request(todo, earlier, feedback, existing, cfg.doc_boost)
             messages = make_messages(system_prompt, request)
 
             max_tokens: int | None = cfg.budget.max_tokens
@@ -775,6 +799,9 @@ def generate_dataset(
             reply = llm.complete(messages, max_tokens)
             reply_text = reply.text
             (raw_dir / f"{todo[0].id}_attempt{attempt}.txt").write_text(reply_text, encoding="utf-8")
+            if reply.reasoning:
+                (raw_dir / f"{todo[0].id}_attempt{attempt}_thinking.txt").write_text(reply.reasoning, encoding="utf-8")
+                log.info("  thinking: %d words", word_count(reply.reasoning))
             if reply.finish_reason == "length":
                 log.warning("  %s: the answer hit the token limit and was cut off", label)
 
@@ -844,6 +871,7 @@ def build_llm(args: argparse.Namespace) -> ChatClient:
         seed=args.seed,
         timeout=args.timeout,
         json_mode=args.json_mode,
+        thinking=args.thinking,
     )
 
 
@@ -865,6 +893,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help="earlier datasets whose people/companies/plans must not be reused (e.g. the 48 test cases)")
     p.add_argument("--out-dir", type=Path, default=Path("batches/generated"))
     p.add_argument("--chunk-size", type=int, default=5, help="cases per call (5 fits max-model-len 12288)")
+    p.add_argument("--doc-boost", type=float, default=1.3,
+                   help="ask for this many times the length table's doc words (the model tends to write short)")
     p.add_argument("--limit", type=int, default=None, help="only the first N cases (pilot run)")
     p.add_argument("--ids", nargs="+", default=[], help="only these prompt IDs, e.g. --ids travel_01 it_06 shop_06")
     p.add_argument("--max-attempts", type=int, default=3, help="calls per chunk before giving up on its failed IDs")
@@ -880,6 +910,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--timeout", type=float, default=1800, help="seconds to wait for one answer")
     p.add_argument("--no-json-mode", dest="json_mode", action="store_false",
                    help="do not ask the server for JSON-only output")
+    p.add_argument("--thinking", action="store_true",
+                   help="let Gemma think before answering (slower; use --chunk-size 1 and a server "
+                        "started with --reasoning-parser gemma4)")
     p.add_argument("--dry-run", action="store_true", help="print the first request and its token count, no generation")
     return p.parse_args(argv)
 
@@ -920,6 +953,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         length_tolerance=args.length_tolerance,
         limit=args.limit,
         ids=args.ids,
+        doc_boost=args.doc_boost,
         budget=budget,
         meta={
             "model": args.model,
@@ -927,6 +961,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "prompt_file": str(args.prompt_file),
             "existing": [str(p) for p in args.existing],
             "chunk_size": args.chunk_size,
+            "doc_boost": args.doc_boost,
+            "thinking": args.thinking,
             "ids": args.ids,
             "limit": args.limit,
             "temperature": args.temperature,
@@ -939,7 +975,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.dry_run:
         selected = [s for s in build_schedule() if not args.ids or s.id in set(args.ids)]
         first_chunk = next(chunked(selected, cfg.chunk_size))
-        request = build_request(first_chunk, earlier=[], feedback=[], existing=existing)
+        request = build_request(first_chunk, earlier=[], feedback=[], existing=existing, doc_boost=args.doc_boost)
         print(f"System prompt: {word_count(system_prompt)} words from {args.prompt_file}")
         print(f"Existing cases: {len(existing)} from {[str(p) for p in args.existing]}")
         if count_tokens is not None:
