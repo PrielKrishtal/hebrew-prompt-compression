@@ -1,4 +1,4 @@
-"""Calculate o200k_base token savings and critical-fact retention metrics."""
+"""Calculate o200k_base token savings, critical-fact retention, and QA accuracy metrics."""
 
 import re
 import unicodedata
@@ -11,38 +11,15 @@ SPACES = re.compile(r"\s+")
 
 
 def count_tokens(text: str) -> int:
-    """Count tokens with the canonical tokenizer.
-
-    Args:
-        text: Text whose tokens should be counted.
-
-    Returns:
-        The number of tokens in `text`.
-    """
     return len(O200K.encode(text))
 
 
 def _is_punct_or_symbol(char: str) -> bool:
-    """Check whether a character belongs to a Unicode punctuation or symbol category.
-
-    Args:
-        char: The character to classify.
-
-    Returns:
-        `True` for a punctuation or symbol character, otherwise `False`.
-    """
     return bool(char) and unicodedata.category(char)[0] in "PS"
 
 
 def normalize_for_match(text: str) -> str:
-    """Normalize text using the exact Test 3 matching rules.
-
-    Args:
-        text: Text to normalize.
-
-    Returns:
-        Text with collapsed whitespace and spaces adjacent to punctuation or symbols removed.
-    """
+    """Collapse whitespace and drop spaces touching punctuation/symbols (exact Test 3 rule)."""
     collapsed = SPACES.sub(" ", text).strip()
     kept = []
     for i, char in enumerate(collapsed):
@@ -55,41 +32,45 @@ def normalize_for_match(text: str) -> str:
 
 
 def facts_kept(facts: list[str], text: str) -> tuple[int, int]:
-    """Count critical facts retained in text after Test 3 normalization.
-
-    Args:
-        facts: Critical facts to search for.
-        text: Compressed text to check.
-
-    Returns:
-        A pair containing the number of input facts and the number found in `text`.
-    """
+    """Return (total_facts, kept_facts) after Test 3 normalization."""
     clean_text = normalize_for_match(text)
-    clean_facts = [normalize_for_match(f) for f in facts]
-    return len(clean_facts), sum(fact in clean_text for fact in clean_facts)
+    return len(facts), sum(normalize_for_match(f) in clean_text for f in facts)
 
 
 def enrich_with_metrics(record: dict[str, Any], case: dict[str, Any]) -> dict[str, Any]:
-    """Add token savings and critical-fact metrics to a compression record.
-
-    Args:
-        record: Compression result containing original and compressed text.
-        case: Case data containing the `critical_facts` list.
-
-    Returns:
-        A copy of `record` augmented with token and fact-retention metrics.
-    """
-    tokens_orig = count_tokens(record["original_text"])
-    tokens_comp = count_tokens(record["compressed_text"])
-    facts_total, facts_ok = facts_kept(case["critical_facts"], record["compressed_text"])
-
+    """Add Stage 1 token savings and critical-fact metrics to one compression record."""
+    t_orig = count_tokens(record["original_text"])
+    t_comp = count_tokens(record["compressed_text"])
+    f_total, f_ok = facts_kept(case["critical_facts"], record["compressed_text"])
     return {
         **record,
-        "tokens_original": tokens_orig,
-        "tokens_compressed": tokens_comp,
-        "tokens_saved": tokens_orig - tokens_comp,
-        "savings_pct": round(100.0 * (1.0 - tokens_comp / tokens_orig), 2),
-        "facts_total": facts_total,
-        "facts_kept": facts_ok,
-        "facts_kept_pct": round(100.0 * facts_ok / facts_total, 2) if facts_total else 0.0,
+        "tokens_original": t_orig,
+        "tokens_compressed": t_comp,
+        "tokens_saved": t_orig - t_comp,
+        "savings_pct": round(100.0 * (1.0 - t_comp / t_orig), 2),
+        "facts_total": f_total,
+        "facts_kept": f_ok,
+        "facts_kept_pct": round(100.0 * f_ok / f_total, 2) if f_total else 0.0,
     }
+
+
+def enrich_with_qa_metrics(judged_records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Add QA accuracy % and accuracy_drop vs. each case's uncompressed 'original' baseline."""
+    def _acc(verdicts: list[bool]) -> float:
+        return round(100.0 * sum(verdicts) / len(verdicts), 2) if verdicts else 0.0
+
+    orig_acc = {r["case_id"]: _acc(r["judge_correct"]) for r in judged_records if r["model_id"] == "original"}
+    enriched = []
+    for rec in judged_records:
+        verdicts = rec["judge_correct"]
+        acc = _acc(verdicts)
+        base = orig_acc.get(rec["case_id"])
+        enriched.append({
+            **rec,
+            "qa_total": len(verdicts),
+            "qa_correct": sum(verdicts),
+            "accuracy_pct": acc,
+            "original_accuracy_pct": base,
+            "accuracy_drop": round(base - acc, 2) if base is not None else None,
+        })
+    return enriched
