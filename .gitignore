@@ -7,3 +7,5 @@ data/cache/
 **/data/cache/
 CLAUDE.md
 .ipynb_checkpoints/
+
+batches/generated/**/raw/
