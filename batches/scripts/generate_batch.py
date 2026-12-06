@@ -17,9 +17,10 @@ How it works:
      If it no longer leaves room for the answer, the run stops with a clear message
      (it never sends a request that cannot fit). Servers without /tokenize (hosted
      APIs) skip this check.
-  4. The reply is parsed and every case is checked against the prompt's self-check.
+  4. The reply is parsed and every case is checked against the prompt's self-check
+     (plus: the company in the agent's introduction must not repeat an earlier one).
      Valid cases are kept; only the failed IDs are requested again, with the list of
-     errors, up to --max-attempts times.
+     errors, up to --max-attempts times. The reasons are also written to the log.
   5. batch.json is rewritten after every call, so a stopped run resumes where it ended.
 
 IDs: the model writes the prompt's IDs (ins_01 ...). On save they get the run
@@ -35,6 +36,7 @@ Requirements: pip install openai
 Usage (vLLM server already running on localhost:8000):
   python generate_batch.py --run 1 --existing batches/feasibility/cases_he.json --dry-run
   python generate_batch.py --run 1 --existing batches/feasibility/cases_he.json --limit 5
+  python generate_batch.py --run 1 --existing batches/feasibility/cases_he.json --ids travel_01 it_06
   python generate_batch.py --run 1 --existing batches/feasibility/cases_he.json
 """
 
@@ -46,6 +48,7 @@ import logging
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -214,6 +217,30 @@ def first_agent_line(history: str) -> str:
     return ""
 
 
+# Words that describe a kind of company, not its name ("ביטוח", "מוקד" ...).
+_GENERIC_COMPANY_WORDS = frozenset(
+    ["ביטוח", "חברת", "חברה", "מוקד", "מחלקת", "מחלקה", "שירות", "לקוחות", "תמיכה", "תביעות", "מרכז", "קופת", "חולים", "בנק", "סניף", "צוות", "אגף", "שירותי", "טכנית", "טכני", "תפעול", "גבייה", "בע״מ", "בעמ", "מכירות", "שימור", "הזמנות", "משלוחים", "חשבונות"]
+)
+_INTRO = re.compile(r"כאן\s+\S+(?:\s+\S+)?\s+מ(?P<company>[^,.!?\n]+)")
+
+
+def _norm_word(word: str) -> str:
+    """Strip punctuation and a leading ה (the), so 'המגן' and 'מגן' compare equal."""
+    word = word.strip("'\"׳״-–()[]")
+    return word[1:] if word.startswith("ה") and len(word) > 3 else word
+
+
+def company_key(history: str) -> frozenset[str]:
+    """The distinctive words of the company the agent names ('כאן דניאל מביטוח הבית המגן' ->
+    {'בית', 'מגן'}). Empty if no company is found or it is only generic ('ממוקד התביעות')."""
+    m = _INTRO.search(first_agent_line(history))
+    if not m:
+        return frozenset()
+    words = (_norm_word(w) for w in m["company"].split()[:4])
+    generic = {_norm_word(w) for w in _GENERIC_COMPANY_WORDS}
+    return frozenset(w for w in words if len(w) > 1 and w not in generic)
+
+
 def _all_strings(case: dict) -> Iterable[str]:
     """Every string in a case, including the strings inside its lists."""
     for value in case.values():
@@ -343,6 +370,19 @@ def check_uniqueness(case: dict, accepted: dict[str, dict], existing: Sequence[d
         for other in existing
         if doc_title(other["doc"]) == title
     ]
+
+    # Company named by the agent: reject if its distinctive words equal or contain another's.
+    key = company_key(case["history"])
+    if key:
+        others = [(i, c) for i, c in accepted.items()] + [(f"existing {c.get('id', '?')}", c) for c in existing]
+        for other_id, other in others:
+            other_key = company_key(other["history"])
+            if other_key and (key <= other_key or other_key <= key):
+                errors.append(
+                    f"the company in the agent's introduction ({' '.join(sorted(key))}) repeats {other_id}; "
+                    "use a new company name"
+                )
+                break
     return errors
 
 
@@ -385,8 +425,14 @@ def build_request(
     existing: Sequence[dict] = (),
 ) -> str:
     """Build the user message: IDs to write, existing and earlier case summaries, retry feedback."""
-    lines = ["Write these cases now, in this order:"]
-    lines += [f"- {s.id} (domain {s.domain}, pattern position {s.position})" for s in slots]
+    lines = ["Write these cases now, in this order. Word counts are targets from the length table:"]
+    for s in slots:
+        t = LENGTH_PATTERN[s.position]
+        lines.append(
+            f"- {s.id} (domain {s.domain}, pattern position {s.position}): "
+            f"history ~{t.history[0]}-{t.history[1]} words, doc ~{t.doc[0]}-{t.doc[1]} words"
+        )
+    lines.append(f"Every doc must have at least {DOC_WORDS[0]} words (count them before you reply).")
 
     if existing:
         lines += ["", "Existing cases from the earlier dataset (never reuse their people, companies, plans or plots):"]
@@ -578,6 +624,7 @@ class RunConfig:
     strict_lengths: bool = False
     length_tolerance: float = 0.10
     limit: int | None = None  # generate only the first N cases (pilot)
+    ids: Sequence[str] = ()  # generate only these prompt IDs, e.g. ("travel_01", "it_06")
     budget: Budget = field(default_factory=Budget)
     meta: dict = field(default_factory=dict)  # written to report.json
 
@@ -589,6 +636,49 @@ class RunSummary:
     total: int
     failed_ids: list[str]
     stopped: str | None = None  # reason, if the run stopped early
+
+
+# ---------------------------------------------------------------------------
+# Progress: a tqdm bar in a terminal, a progress line in log files
+# ---------------------------------------------------------------------------
+
+
+class Progress:
+    """Shows how many cases are done and an ETA. Uses a tqdm bar when the output is a
+    terminal (and tqdm is installed); otherwise writes one log line per chunk."""
+
+    def __init__(self, total: int, done: int) -> None:
+        """Start counting from `done` cases already in batch.json."""
+        self.total, self.done, self.failed = total, done, 0
+        self.start, self.start_done = time.monotonic(), done
+        self.bar = None
+        if sys.stderr.isatty():
+            try:
+                from tqdm import tqdm
+
+                self.bar = tqdm(total=total, initial=done, unit="case", desc="cases")
+            except ImportError:
+                pass
+
+    def update(self, accepted: int, failed: int) -> None:
+        """Record a finished chunk and show the new state."""
+        self.done += accepted
+        self.failed += failed
+        if self.bar is not None:
+            self.bar.update(accepted)
+            self.bar.set_postfix(failed=self.failed)
+            return
+        elapsed = time.monotonic() - self.start
+        made = self.done - self.start_done
+        left = self.total - self.done - self.failed
+        eta = f"~{elapsed / made * left / 60:.0f} min" if made else "unknown"
+        pct = 100 * self.done / self.total if self.total else 100
+        log.info("progress %d/%d (%.0f%%) | failed %d | ETA %s", self.done, self.total, pct, self.failed, eta)
+
+    def close(self) -> None:
+        """Close the bar, if any."""
+        if self.bar is not None:
+            self.bar.close()
 
 
 # ---------------------------------------------------------------------------
@@ -606,7 +696,14 @@ def generate_dataset(
     count_tokens: TokenCounter | None = None,
 ) -> RunSummary:
     """Generate all cases of one run, chunk by chunk, checking, retrying and saving as it goes."""
-    schedule = build_schedule()
+    full_schedule = build_schedule()
+    schedule = full_schedule
+    if cfg.ids:
+        wanted = set(cfg.ids)
+        unknown = wanted - {s.id for s in full_schedule}
+        if unknown:
+            raise ValueError(f"unknown case IDs: {sorted(unknown)}")
+        schedule = [s for s in full_schedule if s.id in wanted]
     if cfg.limit is not None:
         schedule = schedule[: cfg.limit]
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -627,15 +724,16 @@ def generate_dataset(
 
     def save() -> None:
         """Write batch.json and report.json for the current state (IDs with the run number)."""
-        in_order = [accepted[s.id] for s in schedule if s.id in accepted]
+        # Keep every accepted case (also ones outside this --ids/--limit selection), in dataset order.
+        in_order = [accepted[s.id] for s in full_schedule if s.id in accepted]
         write_json_atomic(batch_path, [{**c, "id": to_run_id(c["id"], cfg.run)} for c in in_order])
         write_json_atomic(
             report_path,
             {
                 "meta": cfg.meta,
-                "complete": len(in_order) == len(schedule),
+                "complete": len(in_order) == len(full_schedule),
                 "cases": len(in_order),
-                "planned": len(schedule),
+                "planned": len(full_schedule),
                 "failed_ids": [to_run_id(i, cfg.run) for i in failed_ids],
                 "stopped": stopped,
                 "warnings": {to_run_id(k, cfg.run): v for k, v in warnings.items() if v},
@@ -644,7 +742,8 @@ def generate_dataset(
 
     pending = [s for s in schedule if s.id not in accepted]
     if len(pending) < len(schedule):
-        log.info("Resuming: %d cases already in %s", len(schedule) - len(pending), batch_path)
+        log.info("Resuming: %d of the selected cases already in %s", len(schedule) - len(pending), batch_path)
+    progress = Progress(total=len(schedule), done=len(schedule) - len(pending))
 
     for chunk in chunked(pending, cfg.chunk_size):
         todo, feedback = chunk, []
@@ -653,7 +752,7 @@ def generate_dataset(
                 break
             label = f"{todo[0].id}..{todo[-1].id} attempt {attempt}"
 
-            earlier = [accepted[s.id] for s in schedule if s.id in accepted]
+            earlier = [accepted[s.id] for s in full_schedule if s.id in accepted]
             request = build_request(todo, earlier, feedback, existing)
             messages = make_messages(system_prompt, request)
 
@@ -666,6 +765,7 @@ def generate_dataset(
                     stopped = str(err)
                     log.error("Stopping before %s: %s", label, err)
                     save()
+                    progress.close()
                     return RunSummary(len(accepted), len(schedule), failed_ids, stopped)
                 log.info("Requesting %d cases: %s (prompt %d tokens, answer up to %d)",
                          len(todo), label, prompt_tokens, max_tokens)
@@ -683,6 +783,7 @@ def generate_dataset(
             except ValueError as err:
                 log.warning("  %s: %s", label, err)
                 feedback = [f"your reply was not valid JSON ({err})"]
+                log.info("    rejected the whole reply: not valid JSON")
                 continue
 
             by_id = {c.get("id"): c for c in cases if isinstance(c, dict)}
@@ -704,6 +805,8 @@ def generate_dataset(
                     warnings[slot.id] = result.warnings
 
             log.info("  accepted %d/%d", len(todo) - len(still_todo), len(todo))
+            for msg in feedback:
+                log.info("    rejected %s", msg)
             todo = still_todo
             save()
 
@@ -712,8 +815,10 @@ def generate_dataset(
             log.error("  gave up after %d attempts on %s", cfg.max_attempts, ids)
             failed_ids += ids
             save()
+        progress.update(accepted=len(chunk) - len(todo), failed=len(todo))
 
     save()
+    progress.close()
     return RunSummary(accepted=len(accepted), total=len(schedule), failed_ids=failed_ids)
 
 
@@ -761,6 +866,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--out-dir", type=Path, default=Path("batches/generated"))
     p.add_argument("--chunk-size", type=int, default=5, help="cases per call (5 fits max-model-len 12288)")
     p.add_argument("--limit", type=int, default=None, help="only the first N cases (pilot run)")
+    p.add_argument("--ids", nargs="+", default=[], help="only these prompt IDs, e.g. --ids travel_01 it_06 shop_06")
     p.add_argument("--max-attempts", type=int, default=3, help="calls per chunk before giving up on its failed IDs")
     p.add_argument("--strict-lengths", action="store_true", help="treat the ~ length pattern as hard errors")
     p.add_argument("--length-tolerance", type=float, default=0.10, help="slack on the ~ length pattern (0.10 = 10%%)")
@@ -813,6 +919,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         strict_lengths=args.strict_lengths,
         length_tolerance=args.length_tolerance,
         limit=args.limit,
+        ids=args.ids,
         budget=budget,
         meta={
             "model": args.model,
@@ -820,6 +927,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "prompt_file": str(args.prompt_file),
             "existing": [str(p) for p in args.existing],
             "chunk_size": args.chunk_size,
+            "ids": args.ids,
+            "limit": args.limit,
             "temperature": args.temperature,
             "seed": args.seed,
             "max_model_len": budget.max_model_len,
@@ -828,7 +937,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     if args.dry_run:
-        first_chunk = next(chunked(build_schedule(), cfg.chunk_size))
+        selected = [s for s in build_schedule() if not args.ids or s.id in set(args.ids)]
+        first_chunk = next(chunked(selected, cfg.chunk_size))
         request = build_request(first_chunk, earlier=[], feedback=[], existing=existing)
         print(f"System prompt: {word_count(system_prompt)} words from {args.prompt_file}")
         print(f"Existing cases: {len(existing)} from {[str(p) for p in args.existing]}")
