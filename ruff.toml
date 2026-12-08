@@ -1,0 +1,4 @@
+src = ["feasibility_test/src", "segmentation_check"]
+
+[lint]
+extend-select = ["I"]
