@@ -1,0 +1,36 @@
+{
+    "version": 1,
+    "goals": [
+        "complaint",
+        "refund",
+        "plan change",
+        "technical problem",
+        "billing question",
+        "cancellation",
+        "eligibility",
+        "delay",
+        "dispute",
+        "moving or transfer",
+        "discount",
+        "debt"
+    ],
+    "sub_areas": {
+        "insurance": [
+            "car",
+            "home",
+            "travel",
+            "health",
+            "life",
+            "pet",
+            "phone or gadget",
+            "small business"
+        ],
+        "telecom": [],
+        "banking": [],
+        "health_fund": [],
+        "online_shopping": [],
+        "utilities": [],
+        "it_support": [],
+        "travel": []
+    }
+}
