@@ -9,3 +9,8 @@ CLAUDE.md
 .ipynb_checkpoints/
 
 batches/generated/**/raw/
+
+Findings_log.md
+
+*.egg-info/
+.ruff_cache/
