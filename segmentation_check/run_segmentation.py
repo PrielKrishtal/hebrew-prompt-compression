@@ -5,7 +5,7 @@ import pandas as pd
 import torch
 from transformers import AutoModel, AutoTokenizer
 
-from sample_words import PUNCTUATION, build_pool
+from sample_words import PUNCTUATION, build_pool, sample_pool
 
 HERE = Path(__file__).parent
 REPO_ROOT = HERE.parent
@@ -81,9 +81,6 @@ def add_splits(df: pd.DataFrame, models: dict) -> pd.DataFrame:
 
 
 if __name__ == "__main__":
-    # Load the 100 sampled rows
-    sample = pd.read_csv(RESULTS / "sample.csv", encoding="utf-8-sig")
-
     # Load the cases and the trap words
     with open(CASES_PATH, encoding="utf-8") as f:
         cases = json.load(f)
@@ -91,6 +88,9 @@ if __name__ == "__main__":
         traps = {line.strip() for line in f if line.strip()}
 
     pool = build_pool(cases)
+    labeled = pd.read_csv(RESULTS / "review_labeled.csv", encoding="utf-8-sig")
+    pool = pool[~pool["word"].isin(labeled["word"])]  # skip already-labeled words
+    sample = sample_pool(pool, num_words=500)
     trap_rows = find_trap_rows(pool, traps)
 
     # Combine sample + trap rows(without duplicates and with extra col is_trap:bool)
@@ -110,7 +110,8 @@ if __name__ == "__main__":
     review["note"] = ""
 
     # Save
-    review.to_csv(RESULTS / "review.csv", index=False, encoding="utf-8-sig")
+    review.to_csv(RESULTS / "review_2.csv", index=False, encoding="utf-8-sig")
+    sample.to_csv(RESULTS / "sample_2.csv", index=False, encoding="utf-8-sig")
 
     # Summary
     print(f"Total rows:    {len(review)}")
